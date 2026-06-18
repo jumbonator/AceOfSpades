@@ -50,13 +50,32 @@ engine + `acestream.conf`).
 Backend is **Apple `container`** — first-party, one micro-VM per container, no Docker
 Desktop / OrbStack. (There is no truly-native option; the engine is Linux-only.)
 
-## Prerequisites
+## Install (from Releases)
 
-- macOS 26+ on Apple Silicon (required by Apple `container`).
+No build needed — for yourself or friends:
+
+1. **Apple `container`** (one time): download the `.pkg` from
+   <https://github.com/apple/container/releases> and run it.
+2. Grab `AceOfSpades-vX.Y.Z.zip` from the
+   [Releases](https://github.com/meerzulee/AceOfSpades/releases) page and unzip it.
+3. Move `AceOfSpades.app` to `/Applications`.
+4. The app is ad-hoc signed (not notarized), so clear the download quarantine once:
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/AceOfSpades.app
+   ```
+   (or right-click the app → **Open** → **Open** the first time).
+5. Launch it. First run installs the container kernel and builds the engine image
+   automatically (a few minutes); after that it lives in your menu bar.
+
+Then click any `acestream://` link in your browser.
+
+## Requirements
+
+- **macOS 26+ on Apple Silicon** (required by Apple `container`).
 - A player: IINA / VLC / mpv (the app can install these for you via Homebrew).
-- Apple `container`: download the signed `.pkg` from
-  <https://github.com/apple/container/releases> and install it. That's it — the app
-  handles kernel setup and the image build itself.
+- Apple `container`: the signed `.pkg` from
+  <https://github.com/apple/container/releases>. The app handles kernel setup and the
+  engine image build itself.
 
 ## Setup
 
