@@ -6,3 +6,7 @@ AceOfSpades.app/
 
 # Temp installer scripts the app writes
 *.command
+
+# Release artifacts
+*.zip
+*.dmg
