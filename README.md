@@ -1,4 +1,6 @@
-# AceOfSpades
+<p align="center">
+  <img src="logo-text.png" alt="AceOfSpades" width="280">
+</p>
 
 A macOS menu-bar app. Open it → the AceStream engine starts. Click an
 `acestream://<hash>` link in your browser → it plays in your chosen player
