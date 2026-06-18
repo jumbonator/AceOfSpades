@@ -1,0 +1,107 @@
+# AceOfSpades
+
+A macOS menu-bar app. Open it → the AceStream engine starts. Click an
+`acestream://<hash>` link in your browser → it plays in your chosen player
+(IINA / VLC / mpv). Quit the app → the engine shuts down so it stops using
+resources.
+
+`AceOfSpades.app` registers the `acestream://` URL scheme. A bare CLI binary
+**cannot** do this — macOS only delivers URL-scheme events to a registered
+`.app` bundle — so the Swift binary lives inside the bundle.
+
+## Lifecycle
+
+| You do | Result |
+|---|---|
+| Open `AceOfSpades.app` | Engine container starts; menu-bar icon goes live |
+| Click an `acestream://…` link | Engine ensured, stream opens in selected player (works even on cold launch) |
+| Quit the app | Engine container stops — no background resource use |
+
+Nothing runs in the background while the app is closed.
+
+## UI
+
+A window **dashboard** (dock icon) plus a **menu-bar** item. Closing the window keeps
+the app alive in the menu bar; quitting stops the engine.
+
+Dashboard sections:
+- **Engine** — green = running on :6878, red = stopped. `Start` / `Restart`. A banner
+  appears if Apple `container` isn't installed.
+- **Player** — pick IINA, VLC, or mpv (shown with their app icons). Installed ones show
+  ✓; missing ones get an **Install** button (Homebrew via a Terminal window, or the
+  download site). Selection is remembered.
+- **Recent** — history of opened links from a SQLite DB, with a re-open ↻ button and
+  Clear. DB lives at `~/Library/Application Support/AceOfSpades/aceofspades.db`
+  (`history` table).
+- **Test / Logs / Quit** footer.
+
+Menu-bar item: status line, Open AceOfSpades…, Start/Restart, Quit.
+
+QuickTime is intentionally not offered — it can't play raw MPEG-TS over HTTP.
+
+## The engine
+
+The AceStream engine is a closed-source **x86_64 Linux** binary (Python 3.8) — no
+macOS-native, no arm64 build. So it runs in a Linux container, always `linux/amd64`,
+via Rosetta on Apple Silicon. `engine/Dockerfile` builds a slim engine-only image
+(based on [blaise-io/acelink](https://github.com/blaise-io/acelink), stripped to the
+engine + `acestream.conf`).
+
+Backend is **Apple `container`** — first-party, one micro-VM per container, no Docker
+Desktop / OrbStack. (There is no truly-native option; the engine is Linux-only.)
+
+## Prerequisites
+
+- macOS 26+ on Apple Silicon (required by Apple `container`).
+- A player: IINA / VLC / mpv (the app can install these for you via Homebrew).
+- Apple `container`: download the signed `.pkg` from
+  <https://github.com/apple/container/releases> and install it. That's it — the app
+  handles kernel setup and the image build itself.
+
+## Setup
+
+```sh
+./build.sh            # compile AceOfSpades.app, sign, register the acestream:// scheme
+open AceOfSpades.app    # launch
+```
+
+**First launch is hands-off.** The engine build context is bundled inside the app, so
+on first run it automatically:
+1. `container system start --enable-kernel-install` — installs the default Linux kernel.
+2. `container build` — builds `aceofspades-engine:latest` (~a few minutes; downloads the
+   base image + AceStream; progress shown in the Engine card).
+3. `container run` — starts the engine on :6878.
+
+Subsequent launches just start the existing container (fast). Quit → engine stops.
+
+> Optional: run `./build-engine.sh` beforehand to pre-build the image and skip the
+> first-launch wait. Re-run `build.sh` after editing `AceOfSpades.swift`; re-run
+> `build-engine.sh` (or just relaunch) after editing anything under `engine/`.
+
+### Test from terminal (same path as a browser click)
+
+```sh
+open "acestream://4b7c5f21b435d79c823e47572655a9c157a3ba12"
+```
+
+## Config
+
+Constants at the top of `AceOfSpades.swift` (`ENGINE_PORT`, `CONTAINER`, `PLAYERS`, …);
+engine flags in `engine/acestream.conf`. Rebuild after changes.
+
+> Note: `sh.mrz.aceofspades.plist` (LaunchAgent) would auto-start the
+> app at login — i.e. keep the engine always-on. That is the **opposite** of the
+> open-to-run / quit-to-stop model above. Only install it if you want the engine
+> running all the time.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `AceOfSpades.swift` | Menu-bar app: UI, engine lifecycle, URL handling, player launch |
+| `Info.plist` | Bundle + `acestream://` scheme registration (`LSUIElement`) |
+| `build.sh` | Compile + sign + `lsregister` the app |
+| `engine/Dockerfile` | Slim engine-only image (amd64) |
+| `engine/acestream.conf` | Engine flags (`--bind-all` etc.) |
+| `build-engine.sh` | Build the engine image with `container build` |
+| `sh.mrz.aceofspades.plist` | Optional login auto-start (always-on) |

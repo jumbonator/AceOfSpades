@@ -1,0 +1,8 @@
+# Build output
+AceOfSpades.app/
+
+# macOS
+.DS_Store
+
+# Temp installer scripts the app writes
+*.command
