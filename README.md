@@ -56,8 +56,13 @@ Desktop / OrbStack. (There is no truly-native option; the engine is Linux-only.)
 
 No build needed — for yourself or friends:
 
-1. **Apple `container`** (one time): download the `.pkg` from
-   <https://github.com/apple/container/releases> and run it.
+1. **Apple `container`** (one time): open the latest
+   [apple/container release](https://github.com/apple/container/releases/latest) and,
+   under **Assets**, download the **signed** installer —
+   `container-<version>-installer-signed.pkg` (the one ending `-signed.pkg`, ~85 MB;
+   *not* `-unsigned.pkg` or `-dSYM.zip`). Double-click it and follow the installer
+   (enter your admin password). No need to run anything else — AceOfSpades starts the
+   container service for you.
 2. Grab `AceOfSpades-vX.Y.Z.zip` from the
    [Releases](https://github.com/meerzulee/AceOfSpades/releases) page and unzip it.
 3. Move `AceOfSpades.app` to `/Applications`.
@@ -75,9 +80,9 @@ Then click any `acestream://` link in your browser.
 
 - **macOS 26+ on Apple Silicon** (required by Apple `container`).
 - A player: IINA / VLC / mpv (the app can install these for you via Homebrew).
-- Apple `container`: the signed `.pkg` from
-  <https://github.com/apple/container/releases>. The app handles kernel setup and the
-  engine image build itself.
+- Apple `container`: the **signed** installer (`container-<version>-installer-signed.pkg`)
+  from the [latest release](https://github.com/apple/container/releases/latest). The app
+  handles the container service, kernel setup, and engine image build itself.
 
 ## Setup
 
