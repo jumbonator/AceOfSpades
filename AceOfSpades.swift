@@ -376,7 +376,10 @@ struct Player: Identifiable {
                let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: b) {
                 let cli = app.appendingPathComponent("Contents/MacOS/iina-cli").path
                 if FileManager.default.isExecutableFile(atPath: cli) {
-                    spawn(cli, Player.mpvLiveFlags.map { "--mpv-\($0)" } + [url])
+                    // --no-stdin is required: without it iina-cli assumes our
+                    // null stdin is piped media and IINA blocks reading it
+                    // forever instead of opening the URL.
+                    spawn(cli, ["--no-stdin"] + Player.mpvLiveFlags.map { "--mpv-\($0)" } + [url])
                     return (0, "")
                 }
             }
