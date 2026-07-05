@@ -192,6 +192,7 @@ func engineHealthy() -> Bool {
 }
 
 let engineLock = NSLock()
+var appQuitting = false
 
 func containerInstalled() -> Bool { FileManager.default.fileExists(atPath: CONTAINER) }
 
@@ -655,7 +656,29 @@ final class Store: ObservableObject {
         }
         poll()
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
-            Task.detached { let up = engineHealthy(); await MainActor.run { Store.shared.engineUp = up } }
+            Task.detached {
+                let up = engineHealthy()
+                await MainActor.run { Store.shared.noteHealth(up) }
+            }
+        }
+    }
+
+    // Auto-recovery: if the engine dies mid-stream (crash, container exit),
+    // restart it instead of staying dead until the next manual open. Requires
+    // 3 consecutive failed health checks (~9s) to avoid restarting on a single
+    // slow response, and at most one attempt per minute.
+    private var healthMisses = 0
+    private var lastAutoRestart = Date.distantPast
+    func noteHealth(_ up: Bool) {
+        engineUp = up
+        if up { healthMisses = 0; return }
+        guard hasContainer, !busy, !appQuitting, phase.isEmpty else { return }
+        healthMisses += 1
+        if healthMisses >= 3, Date().timeIntervalSince(lastAutoRestart) > 60 {
+            healthMisses = 0
+            lastAutoRestart = Date()
+            log("engine unreachable for ~9s — auto-restarting")
+            Task.detached { ensureEngine() }
         }
     }
 
@@ -1331,6 +1354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Quit → stop engine, then exit.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        appQuitting = true
         log("quitting — stopping engine")
         Task.detached {
             engineStop()
