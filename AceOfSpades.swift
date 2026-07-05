@@ -6,6 +6,8 @@ import SQLite3
 let ENGINE_NAME  = "aceofspades-engine"
 let ENGINE_IMAGE = "aceofspades-engine:latest"        // built by ./build-engine.sh
 let ENGINE_PORT  = 6878
+let ENGINE_MEM   = "3g"                               // 1g default OOM-kills the engine under load
+let ENGINE_MEM_BYTES: Int64 = 3 * 1024 * 1024 * 1024
 let CONTAINER    = "/usr/local/bin/container"        // Apple native container runtime
 let API_URL      = "http://127.0.0.1:\(ENGINE_PORT)/webui/api/service?method=get_version"
 let SCHEME       = "acestream://"
@@ -216,6 +218,16 @@ func buildImage() -> Bool {
     return true
 }
 
+// Memory limit of the existing engine container, if any (from `container inspect`).
+func containerMemoryBytes() -> Int64? {
+    let r = run(CONTAINER, ["inspect", ENGINE_NAME])
+    guard r.code == 0, let data = r.out.data(using: .utf8),
+          let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+          let cfg = arr.first?["configuration"] as? [String: Any],
+          let res = cfg["resources"] as? [String: Any] else { return nil }
+    return (res["memoryInBytes"] as? NSNumber)?.int64Value
+}
+
 func ensureEngine() {
     engineLock.lock()
     defer { setPhase(""); engineLock.unlock() }
@@ -229,6 +241,14 @@ func ensureEngine() {
     setPhase("Starting container subsystem…")
     _ = run(CONTAINER, ["system", "start", "--enable-kernel-install"])   // first run: auto-install kernel
 
+    // Containers created before the memory bump are capped at the 1 GiB default,
+    // which OOM-kills the engine when streams are switched — recreate them.
+    if let mem = containerMemoryBytes(), mem < ENGINE_MEM_BYTES {
+        log("engine container limited to \(mem / (1024 * 1024)) MB — recreating with \(ENGINE_MEM)")
+        _ = run(CONTAINER, ["stop", ENGINE_NAME])
+        _ = run(CONTAINER, ["delete", ENGINE_NAME])
+    }
+
     let started = run(CONTAINER, ["start", ENGINE_NAME])
     if started.code != 0 {
         // No existing container — build the image if needed, then run fresh.
@@ -239,6 +259,7 @@ func ensureEngine() {
         setPhase("Launching engine container…")
         let r = run(CONTAINER, ["run", "-d", "--name", ENGINE_NAME,
                                 "--arch", "amd64",
+                                "--memory", ENGINE_MEM,
                                 "-p", "127.0.0.1:\(ENGINE_PORT):6878",
                                 ENGINE_IMAGE])
         if r.code != 0 { log("container run failed: \(r.out)"); return }
@@ -255,9 +276,60 @@ func ensureEngine() {
 }
 
 func engineStop() {
+    stopActiveSession()
     guard containerInstalled() else { return }
     log("stopping engine container \(ENGINE_NAME)")
-    _ = run(CONTAINER, ["stop", ENGINE_NAME])
+    if run(CONTAINER, ["stop", ENGINE_NAME]).code != 0 {
+        log("graceful stop failed — killing container")
+        _ = run(CONTAINER, ["kill", ENGINE_NAME])
+    }
+}
+
+// ─── Session lifecycle ───────────────────────────────────────────────────────
+// The engine keeps a torrent session running per getstream request until it is
+// explicitly stopped (or the engine dies). The app keeps exactly ONE playback
+// session and stops it before starting the next — otherwise switching streams
+// piles up sessions until the container hits its memory limit and the engine
+// is OOM-killed.
+struct EngineSession { let playbackURL: String; let commandURL: String? }
+
+let sessionLock = NSLock()
+var activeCommandURL: String?
+
+// Start a session via format=json: the engine resolves the content and hands
+// back a playback_url (for the player) and a command_url (to stop it later).
+func startSession(value: String, param: String) -> EngineSession? {
+    let s = "http://127.0.0.1:\(ENGINE_PORT)/ace/getstream?\(param)=\(value)&format=json"
+    guard let url = URL(string: s) else { return nil }
+    var out: EngineSession?
+    let sem = DispatchSemaphore(value: 0)
+    var req = URLRequest(url: url); req.timeoutInterval = 20
+    URLSession.shared.dataTask(with: req) { data, _, _ in
+        defer { sem.signal() }
+        guard let data = data,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              obj["error"] == nil || obj["error"] is NSNull,
+              let resp = obj["response"] as? [String: Any],
+              let play = resp["playback_url"] as? String else { return }
+        out = EngineSession(playbackURL: play, commandURL: resp["command_url"] as? String)
+    }.resume()
+    _ = sem.wait(timeout: .now() + 21)
+    return out
+}
+
+// Stop the currently playing session (no-op when none). Safe to call with the
+// engine down — the request just fails.
+func stopActiveSession() {
+    sessionLock.lock()
+    let cmd = activeCommandURL
+    activeCommandURL = nil
+    sessionLock.unlock()
+    guard let cmd = cmd, let u = URL(string: cmd + "?method=stop") else { return }
+    log("stopping previous stream session")
+    let sem = DispatchSemaphore(value: 0)
+    var req = URLRequest(url: u); req.timeoutInterval = 5
+    URLSession.shared.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
+    _ = sem.wait(timeout: .now() + 6)
 }
 
 // ─── Players ─────────────────────────────────────────────────────────────────
@@ -368,9 +440,22 @@ func openStream(value: String, param: String, knownName: String?) {
     guard !value.isEmpty else { log("ERROR: empty stream id"); return }
     ensureEngine()
 
-    let stream = "http://127.0.0.1:\(ENGINE_PORT)/ace/getstream?\(param)=\(value)"
+    // Free the previous stream first so sessions never pile up in the engine.
+    stopActiveSession()
+
+    let stream: String
+    if let session = startSession(value: value, param: param) {
+        sessionLock.lock()
+        activeCommandURL = session.commandURL
+        sessionLock.unlock()
+        stream = session.playbackURL
+    } else {
+        log("WARNING: session start (format=json) failed — falling back to direct getstream")
+        stream = "http://127.0.0.1:\(ENGINE_PORT)/ace/getstream?\(param)=\(value)"
+    }
+
     let player = selectedPlayer()
-    log("opening \(player.name) [\(param)]: \(stream)")
+    log("opening \(player.name) [\(param)=\(value)]: \(stream)")
     let r = player.play(stream)
     if r.code != 0 {
         log("\(player.name) failed: \(r.out) — fallback `open -a IINA`")
@@ -472,24 +557,32 @@ let pingSession: URLSession = {
 }()
 
 // Start a session, see if it resolves, then stop it — no player launched.
+// Runs in a DETACHED task on purpose: the caller is a SwiftUI .task that gets
+// cancelled when the row disappears (e.g. switching category mid-probe). A
+// cancelled probe that already started an engine session but never sent the
+// stop would leak that session — enough leaks and the engine OOM-dies.
+// Detaching guarantees start and stop always run as a pair.
 func pingChannel(value: String, param: String) async -> Bool {
-    let s = "http://127.0.0.1:\(ENGINE_PORT)/ace/getstream?\(param)=\(value)&format=json"
-    guard let url = URL(string: s) else { return false }
-    var alive = false
-    var cmd: String?
-    if let (data, _) = try? await pingSession.data(from: url),
-       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-        let errOK = obj["error"] == nil || obj["error"] is NSNull
-        if errOK, let resp = obj["response"] as? [String: Any] {
-            alive = true
-            cmd = resp["command_url"] as? String
+    let probe = Task.detached { () -> Bool in
+        let s = "http://127.0.0.1:\(ENGINE_PORT)/ace/getstream?\(param)=\(value)&format=json"
+        guard let url = URL(string: s) else { return false }
+        var alive = false
+        var cmd: String?
+        if let (data, _) = try? await pingSession.data(from: url),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let errOK = obj["error"] == nil || obj["error"] is NSNull
+            if errOK, let resp = obj["response"] as? [String: Any] {
+                alive = true
+                cmd = resp["command_url"] as? String
+            }
         }
+        // Free the probe session so it doesn't keep downloading.
+        if let c = cmd, let u = URL(string: c + "?method=stop") {
+            _ = try? await pingSession.data(from: u)
+        }
+        return alive
     }
-    // Free the probe session so it doesn't keep downloading.
-    if let c = cmd, let u = URL(string: c + "?method=stop") {
-        _ = try? await pingSession.data(from: u)
-    }
-    return alive
+    return await probe.value
 }
 
 func checkLive(value: String, kind: String) async -> Bool {
@@ -743,10 +836,16 @@ struct RecentRow: View {
                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
-            Button { store.reopen(item) } label: { Image(systemName: "arrow.clockwise") }
-                .buttonStyle(.borderless).help("Re-open")
+            Button { store.reopen(item) } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 26, height: 26)
+                    .background(Circle().fill(Color.accentColor.opacity(0.14)))
+            }
+            .buttonStyle(.plain).help("Re-open")
         }
-        .padding(.vertical, 4)
+        .frame(height: 44)
     }
 }
 
@@ -764,7 +863,9 @@ struct RecentList: View {
                     }
                 }
             }
-            .frame(height: min(CGFloat(max(store.history.count, 1)) * 48, 220))
+            // Row height is fixed at 44 (+1 divider) so the visible area always
+            // ends on a row boundary instead of clipping one mid-row.
+            .frame(height: min(CGFloat(max(store.history.count, 1)) * 45 - 1, 224))
             HStack {
                 Text("\(store.history.count) stream\(store.history.count == 1 ? "" : "s")")
                     .font(.caption2).foregroundStyle(.secondary)
