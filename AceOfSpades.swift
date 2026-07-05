@@ -296,13 +296,13 @@ struct EngineSession { let playbackURL: String; let commandURL: String? }
 let sessionLock = NSLock()
 var activeCommandURL: String?
 
-// HLS playback (default on): raw TS over HTTP breaks audio-track switching in
-// mpv/IINA — the demuxer cache can't refill the new track on an unseekable live
-// stream (mpv#7498), so the stream goes silent until the player is reopened.
-// The engine's HLS output is segmented with clean timestamps, which makes track
-// switching work. Raw TS remains available as a toggle (slightly lower latency).
+// HLS playback (default OFF): the engine's HLS segmenter remuxes to a single
+// program with ONE audio track (only preferred_audio_language is selectable),
+// so multi-language channels lose their other tracks. Raw TS keeps all tracks;
+// the mpv/IINA audio-track-switch silence (mpv#7498) is worked around with
+// player flags instead (see Player.play).
 func hlsEnabled() -> Bool {
-    UserDefaults.standard.object(forKey: "hlsPlayback") as? Bool ?? true
+    UserDefaults.standard.object(forKey: "hlsPlayback") as? Bool ?? false
 }
 
 // Start a session via format=json: the engine resolves the content and hands
@@ -362,14 +362,29 @@ struct Player: Identifiable {
         }
     }
 
+    // Workaround for mpv#7498: on live (unseekable) MPEG-TS, switching audio
+    // tracks silences the stream because mpv waits for an A/V sync point the
+    // broken TS timestamps never deliver. Starting audio unsynced plays the
+    // new track immediately; the seekable cache lets refresh seeks work.
+    static let mpvLiveFlags = ["initial-audio-sync=no", "demuxer-seekable-cache=yes"]
+
     func play(_ url: String) -> (code: Int32, out: String) {
         switch launch {
         case .bundle(let b):
+            // IINA: prefer its bundled CLI so mpv flags can be passed through.
+            if b == "com.colliderli.iina",
+               let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: b) {
+                let cli = app.appendingPathComponent("Contents/MacOS/iina-cli").path
+                if FileManager.default.isExecutableFile(atPath: cli) {
+                    spawn(cli, Player.mpvLiveFlags.map { "--mpv-\($0)" } + [url])
+                    return (0, "")
+                }
+            }
             return run("/usr/bin/open", ["-b", b, url])
         case .cli(let ps):
             guard let bin = ps.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
             else { return (-1, "\(name) not installed") }
-            spawn(bin, ["--force-window=yes", url])
+            spawn(bin, ["--force-window=yes"] + Player.mpvLiveFlags.map { "--\($0)" } + [url])
             return (0, "")
         }
     }
@@ -1128,7 +1143,7 @@ struct SettingsTab: View {
                 Toggle(isOn: $store.hlsPlayback) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Play via HLS").fontWeight(.medium)
-                        Text("Fixes muted audio when switching audio tracks. Turn off for slightly lower latency (raw TS).")
+                        Text("Smoother playback, but keeps only ONE audio track per channel. Leave off to keep all audio languages (raw TS).")
                             .font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
