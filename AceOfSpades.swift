@@ -296,10 +296,20 @@ struct EngineSession { let playbackURL: String; let commandURL: String? }
 let sessionLock = NSLock()
 var activeCommandURL: String?
 
+// HLS playback (default on): raw TS over HTTP breaks audio-track switching in
+// mpv/IINA — the demuxer cache can't refill the new track on an unseekable live
+// stream (mpv#7498), so the stream goes silent until the player is reopened.
+// The engine's HLS output is segmented with clean timestamps, which makes track
+// switching work. Raw TS remains available as a toggle (slightly lower latency).
+func hlsEnabled() -> Bool {
+    UserDefaults.standard.object(forKey: "hlsPlayback") as? Bool ?? true
+}
+
 // Start a session via format=json: the engine resolves the content and hands
 // back a playback_url (for the player) and a command_url (to stop it later).
 func startSession(value: String, param: String) -> EngineSession? {
-    let s = "http://127.0.0.1:\(ENGINE_PORT)/ace/getstream?\(param)=\(value)&format=json"
+    let endpoint = hlsEnabled() ? "manifest.m3u8" : "getstream"
+    let s = "http://127.0.0.1:\(ENGINE_PORT)/ace/\(endpoint)?\(param)=\(value)&format=json"
     guard let url = URL(string: s) else { return nil }
     var out: EngineSession?
     let sem = DispatchSemaphore(value: 0)
@@ -609,6 +619,9 @@ final class Store: ObservableObject {
     @Published var searchUnlocked: Bool
     @Published var tab: AppTab = .home
     @Published var playerExpanded = false
+    @Published var hlsPlayback = hlsEnabled() {
+        didSet { UserDefaults.standard.set(hlsPlayback, forKey: "hlsPlayback") }
+    }
 
     private init() {
         selected = UserDefaults.standard.string(forKey: "player") ?? "IINA"
@@ -1111,6 +1124,17 @@ struct SettingsTab: View {
                 EngineRow()
             }
             Card("Player") { PlayerList() }
+            Card("Playback") {
+                Toggle(isOn: $store.hlsPlayback) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Play via HLS").fontWeight(.medium)
+                        Text("Fixes muted audio when switching audio tracks. Turn off for slightly lower latency (raw TS).")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.switch)
+            }
             Card("App") {
                 HStack {
                     Button("Replay setup") { store.resetOnboarding() }
