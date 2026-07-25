@@ -14,7 +14,7 @@ let ENGINE_DISK_LIMIT: Int64 = 8 * 1024 * 1024 * 1024         // recreate the co
 let API_URL      = "http://127.0.0.1:\(ENGINE_PORT)/webui/api/service?method=get_version"
 let SCHEME       = "acestream://"
 let EXAMPLE_HASH = "4b7c5f21b435d79c823e47572655a9c157a3ba12"
-let VERSION      = "1.0"
+let VERSION = "1.1.0"
 
 let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
