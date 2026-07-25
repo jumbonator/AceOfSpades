@@ -9,6 +9,8 @@ let ENGINE_PORT  = 6878
 let ENGINE_MEM   = "3g"                               // 1g default OOM-kills the engine under load
 let ENGINE_MEM_BYTES: Int64 = 3 * 1024 * 1024 * 1024
 let CONTAINER    = "/usr/local/bin/container"        // Apple native container runtime
+let ENGINE_CACHE_DIR  = "/root/.ACEStream/.acestream_cache"   // engine's stream cache, inside the guest
+let ENGINE_DISK_LIMIT: Int64 = 8 * 1024 * 1024 * 1024         // recreate the container past this
 let API_URL      = "http://127.0.0.1:\(ENGINE_PORT)/webui/api/service?method=get_version"
 let SCHEME       = "acestream://"
 let EXAMPLE_HASH = "4b7c5f21b435d79c823e47572655a9c157a3ba12"
@@ -216,6 +218,11 @@ func buildImage() -> Bool {
     let r = run(CONTAINER, ["build", "--arch", "amd64", "-t", ENGINE_IMAGE, dir])
     if r.code != 0 { log("image build failed: \(r.out)"); return false }
     log("engine image built: \(ENGINE_IMAGE)")
+    // BuildKit's helper container keeps a ~1 GB rootfs around forever and the app
+    // builds once in its life. Drop it; `builder start` re-provisions on demand.
+    // Only on success — a failed build gets retried on the next launch, and that
+    // retry should not have to re-provision the builder first.
+    _ = run(CONTAINER, ["builder", "delete"])
     return true
 }
 
@@ -227,6 +234,69 @@ func containerMemoryBytes() -> Int64? {
           let cfg = arr.first?["configuration"] as? [String: Any],
           let res = cfg["resources"] as? [String: Any] else { return nil }
     return (res["memoryInBytes"] as? NSNumber)?.int64Value
+}
+
+// ─── Disk hygiene ────────────────────────────────────────────────────────────
+// The engine writes live streams to a disk cache inside the container and never
+// prunes the files a finished session leaves behind, so the container's rootfs
+// image grows without bound (36 GB seen in the wild). Reclaiming it takes two
+// levers, because the rootfs is a sparse ext4 image that only ever grows —
+// `fstrim` inside the guest is denied by the VM, so freeing a file in there
+// never hands the blocks back to macOS:
+//
+//   1. purgeEngineCache() deletes the stale cache files, which keeps the ext4's
+//      *logical* usage flat so the sparse image stops inflating further.
+//   2. past ENGINE_DISK_LIMIT the container is deleted and recreated, which is
+//      the only way to actually return the blocks.
+//
+// Recreating costs nothing user-visible: history lives in the host SQLite DB,
+// and the engine regenerates device.key/resolver.db/playlists on first run.
+
+func engineRootfsPath() -> String {
+    FileManager.default.homeDirectoryForCurrentUser.path
+        + "/Library/Application Support/com.apple.container/containers/"
+        + ENGINE_NAME + "/rootfs.ext4"
+}
+
+// Blocks actually allocated to the rootfs image. st_size is useless here: the
+// file is sparse and reports its 512 GB virtual size no matter how empty it is.
+func engineDiskBytes() -> Int64 {
+    var st = stat()
+    guard lstat(engineRootfsPath(), &st) == 0 else { return 0 }
+    return Int64(st.st_blocks) * 512
+}
+
+func humanBytes(_ b: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: b, countStyle: .file)
+}
+
+// Drop the cache files of finished sessions. Needs a RUNNING container, so the
+// only safe moment is engineStop(), after the session is stopped and before the
+// container goes down. The freed size is logged: if upstream ever moves the
+// cache path the glob silently matches nothing, and a "0 bytes" line is the
+// only thing that would give that away.
+func purgeEngineCache() {
+    guard containerInstalled() else { return }
+    let script = "s=$(du -sk '\(ENGINE_CACHE_DIR)' 2>/dev/null | cut -f1); "
+               + "rm -f '\(ENGINE_CACHE_DIR)'/live.* 2>/dev/null; "
+               + "echo purged-kb=${s:-0}; exit 0"
+    let r = run(CONTAINER, ["exec", ENGINE_NAME, "sh", "-c", script])
+    guard let line = r.out.split(whereSeparator: \.isNewline)
+                          .last(where: { $0.hasPrefix("purged-kb=") }),
+          let kb = Int64(line.dropFirst("purged-kb=".count)) else {
+        log("engine cache purge skipped — container not running or exec failed")
+        return
+    }
+    log("engine cache purge freed \(humanBytes(kb * 1024)) inside the container")
+}
+
+// Delete the container so the next start lays down a fresh rootfs image. Always
+// via stop+delete, never rm -rf on the container directory, so the apiserver's
+// state.json stays consistent — a phantom entry breaks `run --name`.
+func recreateEngineContainer(_ why: String) {
+    log("recreating engine container: \(why)")
+    _ = run(CONTAINER, ["stop", ENGINE_NAME])
+    _ = run(CONTAINER, ["delete", ENGINE_NAME])
 }
 
 func ensureEngine() {
@@ -245,9 +315,15 @@ func ensureEngine() {
     // Containers created before the memory bump are capped at the 1 GiB default,
     // which OOM-kills the engine when streams are switched — recreate them.
     if let mem = containerMemoryBytes(), mem < ENGINE_MEM_BYTES {
-        log("engine container limited to \(mem / (1024 * 1024)) MB — recreating with \(ENGINE_MEM)")
-        _ = run(CONTAINER, ["stop", ENGINE_NAME])
-        _ = run(CONTAINER, ["delete", ENGINE_NAME])
+        recreateEngineContainer("memory capped at \(mem / (1024 * 1024)) MB, want \(ENGINE_MEM)")
+    }
+
+    // The rootfs image only grows (see Disk hygiene). Once it is this big, start
+    // from a clean one instead of dragging tens of gigabytes around forever.
+    let disk = engineDiskBytes()
+    if disk > ENGINE_DISK_LIMIT {
+        setPhase("Reclaiming \(humanBytes(disk)) of engine disk cache…")
+        recreateEngineContainer("rootfs grown to \(humanBytes(disk))")
     }
 
     let started = run(CONTAINER, ["start", ENGINE_NAME])
@@ -279,6 +355,7 @@ func ensureEngine() {
 func engineStop() {
     stopActiveSession()
     guard containerInstalled() else { return }
+    purgeEngineCache()      // sessions are done, their cache files are dead weight
     log("stopping engine container \(ENGINE_NAME)")
     if run(CONTAINER, ["stop", ENGINE_NAME]).code != 0 {
         log("graceful stop failed — killing container")
@@ -634,6 +711,7 @@ final class Store: ObservableObject {
     @Published var hasContainer = containerInstalled()
     @Published var history: [HistoryItem] = []
     @Published var phase = ""
+    @Published var engineDisk = engineDiskBytes()
     @Published var onboarded: Bool
     @Published var searchUnlocked: Bool
     @Published var tab: AppTab = .home
@@ -658,7 +736,8 @@ final class Store: ObservableObject {
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
             Task.detached {
                 let up = engineHealthy()
-                await MainActor.run { Store.shared.noteHealth(up) }
+                let disk = engineDiskBytes()
+                await MainActor.run { Store.shared.noteHealth(up, disk: disk) }
             }
         }
     }
@@ -669,8 +748,9 @@ final class Store: ObservableObject {
     // slow response, and at most one attempt per minute.
     private var healthMisses = 0
     private var lastAutoRestart = Date.distantPast
-    func noteHealth(_ up: Bool) {
+    func noteHealth(_ up: Bool, disk: Int64) {
         engineUp = up
+        if disk != engineDisk { engineDisk = disk }
         if up { healthMisses = 0; return }
         guard hasContainer, !busy, !appQuitting, phase.isEmpty else { return }
         healthMisses += 1
@@ -702,6 +782,28 @@ final class Store: ObservableObject {
         Task.detached {
             engineStop(); ensureEngine(); let up = engineHealthy()
             await MainActor.run { Store.shared.engineUp = up; Store.shared.busy = false }
+        }
+    }
+
+    // Purge the stream cache and rebuild the container from a clean rootfs. This
+    // is what actually returns the disk to macOS, so it restarts the engine and
+    // interrupts whatever is playing.
+    func cleanEngineDisk() {
+        guard hasContainer else { return }
+        busy = true
+        Task.detached {
+            let before = engineDiskBytes()
+            setPhase("Reclaiming \(humanBytes(before)) of engine disk cache…")
+            engineStop()                                            // purges the cache dir first
+            recreateEngineContainer("cleaning requested from Settings")
+            ensureEngine()
+            let after = engineDiskBytes(), up = engineHealthy()
+            log("engine disk: \(humanBytes(before)) → \(humanBytes(after))")
+            await MainActor.run {
+                Store.shared.engineUp = up
+                Store.shared.engineDisk = after
+                Store.shared.busy = false
+            }
         }
     }
     func test()                  { Task.detached { handle("\(SCHEME)\(EXAMPLE_HASH)") } }
@@ -795,6 +897,30 @@ struct EngineRow: View {
                 Text(store.phase).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+}
+
+// Disk the engine container is holding, plus a manual reclaim. Growth is capped
+// automatically at ENGINE_DISK_LIMIT on the next engine start; this is the button
+// for when you want the space back right now.
+struct EngineDiskRow: View {
+    @ObservedObject var store = Store.shared
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "internaldrive")
+                .font(.title3).frame(width: 20).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(store.engineDisk > 0 ? "Using \(humanBytes(store.engineDisk))" : "No engine disk yet")
+                    .fontWeight(.medium)
+                Text("Stream cache. Reclaimed automatically past \(humanBytes(ENGINE_DISK_LIMIT)); cleaning restarts the engine.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button("Clean") { store.cleanEngineDisk() }
+                .controlSize(.small)
+                .disabled(store.busy || !store.hasContainer || store.engineDisk == 0)
         }
     }
 }
@@ -1163,6 +1289,8 @@ struct SettingsTab: View {
                 RuntimeRow()
                 Divider()
                 EngineRow()
+                Divider()
+                EngineDiskRow()
             }
             Card("Player") { PlayerList() }
             Card("Playback") {

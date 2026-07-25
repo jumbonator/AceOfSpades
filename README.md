@@ -29,6 +29,8 @@ the app alive in the menu bar; quitting stops the engine.
 Dashboard sections:
 - **Engine** — green = running on :6878, red = stopped. `Start` / `Restart`. A banner
   appears if Apple `container` isn't installed.
+- **Disk** (Settings) — how much disk the engine container is holding, plus `Clean`.
+  See [Disk usage](#disk-usage).
 - **Player** — pick IINA, VLC, or mpv (shown with their app icons). Installed ones show
   ✓; missing ones get an **Install** button (Homebrew via a Terminal window, or the
   download site). Selection is remembered.
@@ -51,6 +53,35 @@ engine + `acestream.conf`).
 
 Backend is **Apple `container`** — first-party, one micro-VM per container, no Docker
 Desktop / OrbStack. (There is no truly-native option; the engine is Linux-only.)
+
+## Disk usage
+
+The engine caches every live stream to disk inside the container and never deletes the
+files a finished session leaves behind. Left alone, the container's rootfs image grows
+without bound — 36 GB was observed after a few weeks of use.
+
+The app keeps that in check by itself, in two steps, because the rootfs is a sparse
+ext4 image that only ever grows: `fstrim` inside the guest is denied by the VM, so
+deleting a file in there never returns the blocks to macOS.
+
+1. On engine stop (quit / restart) the stale cache files are deleted, which keeps the
+   filesystem's logical usage flat so the image stops inflating.
+2. Once the image passes `ENGINE_DISK_LIMIT` (8 GB), the next engine start deletes and
+   recreates the container, which is what actually gives the space back. Recreating is
+   cheap (~2 s) and loses nothing: history lives in the host SQLite DB, and the engine
+   regenerates its own state on first run.
+
+**Settings → Streaming engine** shows the current size with a `Clean` button that does
+step 2 on demand. To reclaim by hand:
+
+```sh
+container stop aceofspades-engine && container delete aceofspades-engine
+container builder delete          # BuildKit's ~1 GB helper container, if present
+du -sh ~/Library/"Application Support"/com.apple.container
+```
+
+The ~1.6 GB left after that is the engine image itself — needed to recreate the
+container without a full rebuild.
 
 ## Install (from Releases)
 
